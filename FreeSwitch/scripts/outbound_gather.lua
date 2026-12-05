@@ -7,30 +7,45 @@ local num_digits   = tonumber(session:getVariable("og_num_digits"))  or 1
 local timeout_sec  = tonumber(session:getVariable("og_timeout_sec")) or 10
 local callback_url = session:getVariable("og_callback_url")  or ""
 
--- Loop up to 6 times so the mobile hears at least one full playback
--- even if the B2BUA answered before the mobile picked up.
+-- Enable in-band DTMF detection so we catch all DTMF types
+-- (RFC 2833, SIP INFO, and in-band)
+session:execute("start_dtmf")
+
 local digits = ""
 local max_tries = 6
 
 for i = 1, max_tries do
+  freeswitch.consoleLog("INFO", string.format("[outbound_gather] try %d/%d\n", i, max_tries))
+
+  -- Stream main message; any DTMF digit interrupts it
   if main_audio ~= "" then
-    session:streamFile(main_audio)
+    session:streamFile(main_audio, "0123456789*#")
+    digits = session:getVariable("last_dtmf_digit") or ""
+    freeswitch.consoleLog("INFO", string.format("[outbound_gather] after main: dtmf='%s'\n", digits))
+    if digits ~= "" then break end
     session:sleep(300)
   end
 
+  -- Stream gather prompt; any DTMF digit interrupts it
   if gather_audio ~= "" then
-    session:execute("play_and_get_digits",
-      string.format("%d %d 1 %d # %s silence_stream://200 input_digit %d \\d+",
-        num_digits, num_digits, timeout_sec * 1000, gather_audio, timeout_sec * 1000))
-    digits = session:getVariable("input_digit") or ""
+    session:streamFile(gather_audio, "0123456789*#")
+    digits = session:getVariable("last_dtmf_digit") or ""
+    freeswitch.consoleLog("INFO", string.format("[outbound_gather] after gather: dtmf='%s'\n", digits))
+    if digits ~= "" then break end
   end
 
-  if digits ~= "" then break end
+  -- Wait for digit for up to timeout_sec seconds
+  local digit = session:getDigits(num_digits, "#", timeout_sec * 1000)
+  freeswitch.consoleLog("INFO", string.format("[outbound_gather] getDigits='%s'\n", digit))
+  if digit ~= "" then
+    digits = digit
+    break
+  end
 
   session:sleep(300)
 end
 
-freeswitch.consoleLog("INFO", "[outbound_gather] Digits: " .. digits .. "\n")
+freeswitch.consoleLog("INFO", "[outbound_gather] Final digits: " .. digits .. "\n")
 
 if digits ~= "" and callback_url ~= "" then
   freeswitch.consoleLog("INFO", "[outbound_gather] Callback: " .. callback_url .. "\n")
