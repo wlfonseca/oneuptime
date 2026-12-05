@@ -13,6 +13,9 @@ import { CallRequestMessage, GatherInput, Say } from "Common/Types/Call/CallRequ
 import FreeSwitchConfig from "Common/Types/CallAndSMS/FreeSwitchConfig";
 import BadDataException from "Common/Types/Exception/BadDataException";
 import logger from "Common/Server/Utils/Logger";
+import JSONWebToken from "Common/Server/Utils/JsonWebToken";
+import JSONFunctions from "Common/Types/JSONFunctions";
+import OneUptimeDate from "Common/Types/Date";
 import net from "net";
 import http from "http";
 import https from "https";
@@ -453,6 +456,161 @@ export default class FreeSwitchCallProvider implements ICallProvider {
     return this.sendFsCli(command);
   }
 
+  /**
+   * Originates an outbound call and waits for the far-end to truly answer
+   * before executing the Lua script.
+   *
+   * The cw2pbx B2BUA responds 200 OK immediately while still ringing the
+   * mobile, so we cannot use `&lua()` in the originate string — the script
+   * would start playing before the user picks up. Instead we:
+   *   1. Originate with `&park()` via bgapi (non-blocking).
+   *   2. Subscribe to ESL events on the same connection.
+   *   3. Wait for a second CHANNEL_ANSWER event (the cw2pbx notifies us when
+   *      the mobile answers via a re-INVITE / UPDATE).
+   *   4. Only then execute `uuid_execute UUID lua outbound_gather.lua`.
+   */
+  private async originateAndWaitForAnswer(
+    originateVars: string,
+    gatewayName: string,
+    destination: string,
+    timeoutSec: number,
+  ): Promise<string> {
+    const host: string = this.config.eventSocketHost || "127.0.0.1";
+    const port: number = this.config.eventSocketPort || 8021;
+    const password: string = this.config.eventSocketPassword || "ClueCon";
+
+    return new Promise<string>((resolve, reject) => {
+      const client: net.Socket = new net.Socket();
+      let buffer: string = "";
+      let channelUuid: string = "";
+      let answered: boolean = false;
+      let answerCount: number = 0; // first = cw2pbx 200 OK, second = mobile answer
+      let done: boolean = false;
+      // State machine: auth → events → originate → waiting
+      let authDone: boolean = false;
+      let eventsDone: boolean = false;
+
+      const finish: (err?: Error, uuid?: string) => void = (err, uuid) => {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(hardTimeout);
+        client.destroy();
+        if (err) {
+          reject(err);
+        } else {
+          resolve(uuid || "");
+        }
+      };
+
+      const hardTimeout: NodeJS.Timeout = setTimeout(
+        () => finish(new BadDataException("originateAndWaitForAnswer timed out")),
+        (timeoutSec + 30) * 1000,
+      );
+
+      client.connect(port, host);
+
+      client.on("error", (err: Error) => finish(err));
+      client.on("close", () => {
+        if (!done) {
+          finish(new BadDataException("ESL connection closed unexpectedly"));
+        }
+      });
+
+      client.on("data", (data: Buffer) => {
+        buffer += data.toString();
+
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const msg: string = buffer.substring(0, idx);
+          buffer = buffer.substring(idx + 2);
+
+          if (msg.includes("Content-Type: auth/request")) {
+            client.write(`auth ${password}\n\n`);
+
+          } else if (msg.includes("Content-Type: command/reply")) {
+            if (!authDone) {
+              // Response to auth command
+              if (msg.includes("Reply-Text: +OK")) {
+                authDone = true;
+                client.write(
+                  "event plain CHANNEL_ANSWER CHANNEL_HANGUP BACKGROUND_JOB CALL_UPDATE\n\n",
+                );
+              } else {
+                finish(new BadDataException("ESL auth failed"));
+              }
+            } else if (!eventsDone) {
+              // Response to event subscription — now fire the originate
+              eventsDone = true;
+              const originateCmd: string = `originate {${originateVars}}sofia/gateway/${gatewayName}/${destination} &park()`;
+              client.write(`bgapi ${originateCmd}\n\n`);
+            }
+            // bgapi ack (another command/reply) — ignore, wait for BACKGROUND_JOB event
+
+          } else if (msg.includes("Content-Type: text/event-plain")) {
+            // Parse event headers
+            const headers: Record<string, string> = {};
+            for (const line of msg.split("\n")) {
+              const colon: number = line.indexOf(": ");
+              if (colon !== -1) {
+                headers[line.substring(0, colon)] = line.substring(colon + 2);
+              }
+            }
+
+            const eventName: string = headers["Event-Name"] || "";
+            const uuid: string = headers["Unique-ID"] || "";
+
+            if (eventName === "BACKGROUND_JOB") {
+              // Job body is separated by blank line
+              const bodyIdx: number = msg.indexOf("\n\n");
+              const body: string = bodyIdx !== -1 ? msg.substring(bodyIdx + 2).trim() : "";
+              const match: RegExpMatchArray | null = body.match(/\+OK\s+([a-f0-9-]+)/);
+              if (match) {
+                channelUuid = match[1];
+                logger.debug(`originateAndWaitForAnswer: channel UUID = ${channelUuid}`, {
+                  service: "notification",
+                });
+              } else {
+                finish(new BadDataException(`Originate failed: ${body}`));
+              }
+
+            } else if (eventName === "CHANNEL_ANSWER" && uuid === channelUuid) {
+              answerCount++;
+              logger.debug(`originateAndWaitForAnswer: CHANNEL_ANSWER #${answerCount}`, {
+                service: "notification",
+              });
+              if (answerCount >= 2) {
+                // Second CHANNEL_ANSWER = mobile answered (cw2pbx sent re-INVITE after mobile picks up)
+                answered = true;
+                finish(undefined, channelUuid);
+              }
+              // First CHANNEL_ANSWER = cw2pbx B2BUA 200 OK — keep waiting
+
+            } else if (eventName === "CALL_UPDATE" && uuid === channelUuid) {
+              // cw2pbx sent a SIP UPDATE when the mobile answered — treat as mobile answer
+              logger.debug(`originateAndWaitForAnswer: CALL_UPDATE received — treating as mobile answer`, {
+                service: "notification",
+              });
+              if (!answered) {
+                answered = true;
+                finish(undefined, channelUuid);
+              }
+
+            } else if (eventName === "CHANNEL_HANGUP" && uuid === channelUuid) {
+              const cause: string = headers["Hangup-Cause"] || "UNKNOWN";
+              if (!answered) {
+                finish(new BadDataException(`Call ended before answer: ${cause}`));
+              } else {
+                finish();
+              }
+            }
+          }
+        }
+      });
+    });
+  }
+
   private async ensureGatewayConfigured(): Promise<void> {
     const gatewayName: string | undefined = this.config.gatewayName;
     const sipHost: string | undefined = this.config.sipProviderHost;
@@ -561,45 +719,55 @@ export default class FreeSwitchCallProvider implements ICallProvider {
       gatherAudioPath = await this.generateTtsAudio(gatherText);
     }
 
-    // Build originate command with inline dialplan
-    let appString: string;
-
-    if (gatherInput && gatherAudioPath) {
-      // Play main message, then use read (play_and_get_digits) for DTMF
-      const mainPlay: string = audioPath
-        ? `playback(${audioPath})`
-        : `speak(flite|slt|${mainMessage.replace(/'/g, "")})`;
-
-      // read: min_digits, max_digits, tries, timeout_ms, terminators, file, variable, digit_timeout, regex
-      const gatherPlay: string = gatherAudioPath;
-      appString = `'${mainPlay},sleep(500),read(1 1 3 5000 # ${gatherPlay} input_digit 5000 .)'`;
-    } else if (audioPath) {
-      // Just play audio twice
-      appString = `'&playback(${audioPath}),sleep(2000),playback(${audioPath}),sleep(5000)'`;
-    } else {
-      const escaped: string = mainMessage.replace(/'/g, "");
-      appString = `'&speak(flite|slt|${escaped})'`;
-    }
-
-    let originateCmd: string;
-
     if (gatherInput) {
-      // Pass args via channel variables — &lua(script args) does NOT forward args in inline originate
+      // Pass audio paths and params via channel variables; Lua loops playback
+      // so the mobile hears the message regardless of when it picks up.
       const mainFile: string = audioPath || "";
       const gatherFile: string = gatherAudioPath || "";
-      const callbackUrl: string = gatherInput.responseUrl ? gatherInput.responseUrl.toString() : "";
+      const callbackUrl: string = gatherInput.responseUrl && gatherInput.onInputCallRequest
+        ? gatherInput.responseUrl.addQueryParam(
+            "token",
+            JSONWebToken.signJsonPayload(
+              JSONFunctions.serialize(gatherInput.onInputCallRequest as any),
+              OneUptimeDate.getDayInSeconds(),
+            ),
+          ).toString()
+        : (gatherInput.responseUrl ? gatherInput.responseUrl.toString() : "");
       const numDigits: number = gatherInput.numDigits;
       const timeoutSec: number = gatherInput.timeoutInSeconds || 10;
-      originateCmd = `originate {origination_caller_id_number=${callerId},originate_timeout=${timeout},ignore_early_media=true,og_main_audio=${mainFile},og_gather_audio=${gatherFile},og_num_digits=${numDigits},og_timeout_sec=${timeoutSec},og_callback_url=${callbackUrl}}sofia/gateway/${gatewayName}/${destination} &lua(outbound_gather.lua)`;
+
+      const originateVars: string = [
+        `origination_caller_id_number=${callerId}`,
+        `originate_timeout=${timeout}`,
+        `og_main_audio=${mainFile}`,
+        `og_gather_audio=${gatherFile}`,
+        `og_num_digits=${numDigits}`,
+        `og_timeout_sec=${timeoutSec}`,
+        `og_callback_url=${callbackUrl}`,
+      ].join(",");
+
+      const originateCmd: string = `originate {${originateVars}}sofia/gateway/${gatewayName}/${destination} &lua(outbound_gather.lua)`;
+      logger.debug(`FreeSwitch originate (gather): ${originateCmd}`, {
+        service: "notification",
+      });
+      await this.sendCommand(originateCmd);
     } else {
-      originateCmd = `originate {origination_caller_id_number=${callerId},originate_timeout=${timeout},ignore_early_media=true}sofia/gateway/${gatewayName}/${destination} ${appString}`;
+      // No gather: play audio twice and hang up
+      let appString: string;
+      if (audioPath) {
+        appString = `'&playback(${audioPath}),sleep(2000),playback(${audioPath}),sleep(5000)'`;
+      } else {
+        const escaped: string = mainMessage.replace(/'/g, "");
+        appString = `'&speak(flite|slt|${escaped})'`;
+      }
+      const originateCmd: string = `originate {origination_caller_id_number=${callerId},originate_timeout=${timeout},ignore_early_media=true}sofia/gateway/${gatewayName}/${destination} ${appString}`;
+
+      logger.debug(`FreeSwitch originate: ${originateCmd}`, {
+        service: "notification",
+      });
+
+      await this.sendCommand(originateCmd);
     }
-
-    logger.debug(`FreeSwitch originate: ${originateCmd}`, {
-      service: "notification",
-    });
-
-    await this.sendCommand(originateCmd);
 
     if (statusCallbackUrl) {
       await this.configureCallBack(
